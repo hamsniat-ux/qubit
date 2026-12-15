@@ -1,0 +1,407 @@
+/**
+ * ShopLoop backend (zero dependencies — Node 18+)
+ * ------------------------------------------------
+ * Serves the SPA and the APIs the frontend already calls:
+ *
+ *   GET  /api/state     → { state: <root> | null }
+ *   POST /api/state     ← full root object
+ *   DELETE /api/state   → clear (dev)
+ *   POST /api/assistant ← { question, language, state } → { answer }
+ *   GET  /api/health
+ *
+ * State persists in data/state.json.
+ */
+
+const http = require("http");
+const fs = require("fs");
+const path = require("path");
+const { URL } = require("url");
+
+const PORT = Number(process.env.PORT) || 3847;
+const DATA_DIR = path.join(__dirname, "data");
+const STATE_FILE = path.join(DATA_DIR, "state.json");
+const PUBLIC_DIR = path.join(__dirname, "public");
+
+function ensureDataDir() {
+  if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
+}
+
+function readState() {
+  try {
+    if (!fs.existsSync(STATE_FILE)) return null;
+    const state = JSON.parse(fs.readFileSync(STATE_FILE, "utf8"));
+    if (!state || typeof state !== "object") return null;
+    if (!state.shops || !Array.isArray(state.order)) return null;
+    return state;
+  } catch {
+    return null;
+  }
+}
+
+function writeState(state) {
+  ensureDataDir();
+  const tmp = STATE_FILE + ".tmp";
+  fs.writeFileSync(tmp, JSON.stringify(state, null, 2), "utf8");
+  fs.renameSync(tmp, STATE_FILE);
+}
+
+function isValidRoot(body) {
+  return (
+    body &&
+    typeof body === "object" &&
+    body.shops &&
+    typeof body.shops === "object" &&
+    Array.isArray(body.order)
+  );
+}
+
+function sendJson(res, status, obj) {
+  const body = JSON.stringify(obj);
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Content-Length": Buffer.byteLength(body),
+    "Cache-Control": "no-store",
+  });
+  res.end(body);
+}
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    const limit = 4 * 1024 * 1024;
+    req.on("data", (c) => {
+      size += c.length;
+      if (size > limit) {
+        reject(Object.assign(new Error("Body too large"), { status: 413 }));
+        req.destroy();
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on("end", () => {
+      const raw = Buffer.concat(chunks).toString("utf8");
+      if (!raw) return resolve(null);
+      try {
+        resolve(JSON.parse(raw));
+      } catch {
+        reject(Object.assign(new Error("Invalid JSON"), { status: 400 }));
+      }
+    });
+    req.on("error", reject);
+  });
+}
+
+const MIME = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".ico": "image/x-icon",
+  ".woff2": "font/woff2",
+};
+
+function serveStatic(req, res, urlPath) {
+  let rel = decodeURIComponent(urlPath.split("?")[0]);
+  if (rel === "/" || rel === "") rel = "/index.html";
+  const file = path.normalize(path.join(PUBLIC_DIR, rel));
+  if (!file.startsWith(PUBLIC_DIR)) {
+    res.writeHead(403);
+    return res.end("Forbidden");
+  }
+  if (!fs.existsSync(file) || fs.statSync(file).isDirectory()) {
+    const index = path.join(PUBLIC_DIR, "index.html");
+    if (fs.existsSync(index)) {
+      res.writeHead(200, { "Content-Type": MIME[".html"] });
+      return fs.createReadStream(index).pipe(res);
+    }
+    res.writeHead(404);
+    return res.end("Not found");
+  }
+  const ext = path.extname(file).toLowerCase();
+  res.writeHead(200, { "Content-Type": MIME[ext] || "application/octet-stream" });
+  fs.createReadStream(file).pipe(res);
+}
+
+function localAdvice(language, shop) {
+  const lang = (language || "en").slice(0, 2).toLowerCase();
+  const products = (shop && shop.products) || [];
+  const available = products.filter((p) => p.available).length;
+  const out = products.length - available;
+  const cash = Number(shop && shop.cash != null ? shop.cash : 0);
+  const bills = (shop && shop.bills) || [];
+  const dueSoon = bills.filter((b) => Number(b.due) <= 3).length;
+  const requests = (shop && shop.requests) || [];
+  const name = (shop && shop.shop) || "your shop";
+
+  const lines = {
+    en: [
+      name + ": " + available + " items available, " + out + " not available.",
+      "Cash on hand is about ₹" + Math.round(cash).toLocaleString("en-IN") + ".",
+      dueSoon
+        ? dueSoon + " bill(s) due within 3 days — prioritise those payments."
+        : "No urgent bills in the next 3 days.",
+      requests.length
+        ? "Customers asked for: " +
+          requests
+            .slice(-5)
+            .map((r) => r.item || r)
+            .join(", ") +
+          ". Consider restocking high-demand items."
+        : "No open customer requests right now.",
+      out > available
+        ? "More than half your list is unavailable. Update stock or mark what you can get today."
+        : "Stock coverage looks healthy — keep availability updated so customers trust the live view.",
+    ],
+    hi: [
+      name + ": " + available + " उपलब्ध, " + out + " अनुपलब्ध।",
+      "नकद लगभग ₹" + Math.round(cash).toLocaleString("hi-IN") + " है।",
+      dueSoon
+        ? dueSoon + " बिल 3 दिनों में देय हैं — पहले उन्हें चुकाएँ।"
+        : "अगले 3 दिनों में कोई जरूरी बिल नहीं।",
+      requests.length
+        ? "ग्राहक माँग: " +
+          requests
+            .slice(-5)
+            .map((r) => r.item || r)
+            .join(", ") +
+          "।"
+        : "अभी कोई खुली ग्राहक माँग नहीं।",
+      "स्टॉक उपलब्धता नियमित अपडेट करें ताकि ग्राहक भरोसा करें।",
+    ],
+    kn: [
+      name + ": " + available + " ಲಭ್ಯ, " + out + " ಲಭ್ಯವಿಲ್ಲ.",
+      "ನಗದು ಸುಮಾರು ₹" + Math.round(cash).toLocaleString("en-IN") + ".",
+      dueSoon
+        ? dueSoon + " ಬಿಲ್‌ಗಳು 3 ದಿನಗಳಲ್ಲಿ ಬಾಕಿ — ಮೊದಲು ಪಾವತಿಸಿ."
+        : "ಮುಂದಿನ 3 ದಿನಗಳಲ್ಲಿ ತುರ್ತು ಬಿಲ್ ಇಲ್ಲ.",
+      requests.length
+        ? "ಗ್ರಾಹಕರ ವಿನಂತಿ: " +
+          requests
+            .slice(-5)
+            .map((r) => r.item || r)
+            .join(", ") +
+          "."
+        : "ತೆರೆದ ಗ್ರಾಹಕ ವಿನಂತಿಗಳಿಲ್ಲ.",
+      "ಲಭ್ಯತೆಯನ್ನು ನಿಯಮಿತವಾಗಿ ನವೀಕರಿಸಿ.",
+    ],
+  };
+
+  return (lines[lang] || lines.en).filter(Boolean).join(" ");
+}
+
+function answerQuestion(question, language, shop) {
+  const q = String(question || "").toLowerCase();
+  const products = (shop && shop.products) || [];
+  const bills = (shop && shop.bills) || [];
+  const requests = (shop && shop.requests) || [];
+  const sales = (shop && shop.salesHistory) || [];
+  const cash = Number(shop && shop.cash != null ? shop.cash : 0);
+  const hi = (language || "").startsWith("hi");
+  const kn = (language || "").startsWith("kn");
+
+  if (/cash|money|ನಗದು|नकद|balance|bank/.test(q)) {
+    const due = bills.reduce((a, b) => a + Number(b.amount || 0), 0);
+    if (hi)
+      return (
+        "अभी नकद लगभग ₹" +
+        Math.round(cash).toLocaleString("hi-IN") +
+        " है। कुल बकाया बिल ₹" +
+        Math.round(due).toLocaleString("hi-IN") +
+        "।"
+      );
+    if (kn)
+      return (
+        "ಈಗ ನಗದು ಸುಮಾರು ₹" +
+        Math.round(cash).toLocaleString("en-IN") +
+        ". ಒಟ್ಟು ಬಾಕಿ ಬಿಲ್ ₹" +
+        Math.round(due).toLocaleString("en-IN") +
+        "."
+      );
+    return (
+      "Cash on hand is about ₹" +
+      Math.round(cash).toLocaleString("en-IN") +
+      ". Outstanding bills total ₹" +
+      Math.round(due).toLocaleString("en-IN") +
+      "."
+    );
+  }
+
+  if (/bill|payment|due|ಬಿಲ್|बिल/.test(q)) {
+    if (!bills.length) {
+      return hi ? "कोई बिल दर्ज नहीं है।" : kn ? "ಯಾವುದೇ ಬಿಲ್ ನೋಂದಾಯಿಸಲಾಗಿಲ್ಲ." : "No bills recorded yet.";
+    }
+    const top = [...bills]
+      .sort((a, b) => Number(a.due) - Number(b.due))
+      .slice(0, 5)
+      .map(
+        (b) =>
+          (b.name || "Bill") +
+          " ₹" +
+          Number(b.amount || 0).toLocaleString("en-IN") +
+          " (in " +
+          b.due +
+          "d)"
+      )
+      .join("; ");
+    return hi ? "बिल: " + top : kn ? "ಬಿಲ್‌ಗಳು: " + top : "Upcoming bills: " + top;
+  }
+
+  if (/request|customer|want|ask|ಗ್ರಾಹಕ|ग्राहक|ಬೇಕು/.test(q)) {
+    if (!requests.length) {
+      return hi
+        ? "अभी कोई ग्राहक अनुरोध नहीं।"
+        : kn
+          ? "ಈಗ ಯಾವುದೇ ಗ್ರಾಹಕ ವಿನಂತಿ ಇಲ್ಲ."
+          : "No customer requests right now.";
+    }
+    const items = requests
+      .slice(-8)
+      .map((r) => r.item || r)
+      .join(", ");
+    return hi ? "हाल की माँग: " + items : kn ? "ಇತ್ತೀಚಿನ ವಿನಂತಿಗಳು: " + items : "Recent customer asks: " + items;
+  }
+
+  if (/stock|available|inventory|product|out|ಲಭ್ಯ|स्टॉक|उपलब्ध/.test(q)) {
+    const avail = products.filter((p) => p.available);
+    const missing = products.filter((p) => !p.available);
+    const aList = avail
+      .slice(0, 8)
+      .map((p) => p.name)
+      .join(", ");
+    const mList = missing
+      .slice(0, 8)
+      .map((p) => p.name)
+      .join(", ");
+    if (hi)
+      return (
+        "उपलब्ध (" +
+        avail.length +
+        "): " +
+        (aList || "—") +
+        ". अनुपलब्ध (" +
+        missing.length +
+        "): " +
+        (mList || "—") +
+        "।"
+      );
+    if (kn)
+      return (
+        "ಲಭ್ಯ (" +
+        avail.length +
+        "): " +
+        (aList || "—") +
+        ". ಲಭ್ಯವಿಲ್ಲ (" +
+        missing.length +
+        "): " +
+        (mList || "—")
+      );
+    return (
+      "Available (" +
+      avail.length +
+      "): " +
+      (aList || "—") +
+      ". Not available (" +
+      missing.length +
+      "): " +
+      (mList || "—") +
+      "."
+    );
+  }
+
+  if (/sale|revenue|today|ಮಾರಾಟ|बिक्री/.test(q)) {
+    const today = sales[sales.length - 1];
+    if (!today) {
+      return hi
+        ? "बिक्री इतिहास अभी खाली है। दैनिक बिक्री दर्ज करें।"
+        : kn
+          ? "ಮಾರಾಟ ಇತಿಹಾಸ ಖಾಲಿ. ದೈನಂದಿನ ಮಾರಾಟ ನಮೂದಿಸಿ."
+          : "No sales history yet. Log daily sales to see trends.";
+    }
+    const amt = Number(today.amount || today.sales || 0);
+    return hi
+      ? "हाल की बिक्री प्रविष्टि: ₹" + amt.toLocaleString("hi-IN") + "."
+      : kn
+        ? "ಇತ್ತೀಚಿನ ಮಾರಾಟ: ₹" + amt.toLocaleString("en-IN") + "."
+        : "Latest sales entry: ₹" + amt.toLocaleString("en-IN") + ".";
+  }
+
+  return localAdvice(language, shop);
+}
+
+async function handleApi(req, res, pathname) {
+  if (pathname === "/api/health" && req.method === "GET") {
+    return sendJson(res, 200, { ok: true, hasState: !!readState(), uptime: process.uptime() });
+  }
+
+  if (pathname === "/api/state" && req.method === "GET") {
+    return sendJson(res, 200, { state: readState() });
+  }
+
+  if (pathname === "/api/state" && req.method === "POST") {
+    const body = await readBody(req);
+    if (!isValidRoot(body)) {
+      return sendJson(res, 400, {
+        error: "Invalid state. Expected { order: string[], shops: object, active?: string }",
+      });
+    }
+    writeState(body);
+    return sendJson(res, 200, { ok: true });
+  }
+
+  if (pathname === "/api/state" && req.method === "DELETE") {
+    if (fs.existsSync(STATE_FILE)) fs.unlinkSync(STATE_FILE);
+    return sendJson(res, 200, { ok: true });
+  }
+
+  if (pathname === "/api/assistant" && req.method === "POST") {
+    const body = (await readBody(req)) || {};
+    const { question, language, state } = body;
+    if (!question || typeof question !== "string") {
+      return sendJson(res, 400, { error: "question is required" });
+    }
+    const shop = state && typeof state === "object" ? state : {};
+    return sendJson(res, 200, { answer: answerQuestion(question.trim(), language, shop) });
+  }
+
+  sendJson(res, 404, { error: "Not found" });
+}
+
+const server = http.createServer(async (req, res) => {
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Access-Control-Allow-Methods", "GET,POST,DELETE,OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+  if (req.method === "OPTIONS") {
+    res.writeHead(204);
+    return res.end();
+  }
+
+  let pathname = "/";
+  try {
+    pathname = new URL(req.url || "/", "http://" + (req.headers.host || "localhost")).pathname;
+  } catch (_) {}
+
+  try {
+    if (pathname.startsWith("/api/")) {
+      await handleApi(req, res, pathname);
+      return;
+    }
+    serveStatic(req, res, pathname);
+  } catch (err) {
+    const status = err.status || 500;
+    if (!res.headersSent) sendJson(res, status, { error: err.message || "Server error" });
+    else res.end();
+    if (status >= 500) console.error(err);
+  }
+});
+
+ensureDataDir();
+server.listen(PORT, () => {
+  console.log("ShopLoop backend → http://localhost:" + PORT);
+  console.log("  GET/POST/DELETE  /api/state");
+  console.log("  POST             /api/assistant");
+  console.log("  GET              /api/health");
+  console.log("  State file: " + STATE_FILE);
+});
